@@ -10,22 +10,29 @@ contract AlumniCharityFund {
     uint256 public constant MAX_PARTICIPANTS = 200;
     uint256 public constant VOTING_THRESHOLD_PERCENT = 51;
     uint256 public constant VOTING_DURATION = 7 days;
-    uint256 public constant MIN_DEPOSIT = 0.01 ether;
-    uint256 public constant MAX_INDIVIDUAL_BALANCE = 500 ether;
     
     // Структуры
+    // Упрощенные структуры без isActive
     struct Beneficiary {
         string name;
         address wallet;
-        bool isActive;
         uint256 addedTimestamp;
     }
-    
+
     struct Participant {
         uint256 balance;
-        bool isActive;
         uint256 joinedTimestamp;
     }
+
+    // Измененные массивы для хранения активных записей
+    address[] private activeParticipants;
+    address[] private activeBeneficiaries;
+
+    // Маппинги для быстрого доступа к данным
+    mapping(address => Participant) public participants; // Только для активных участников
+    mapping(address => bool) public isActiveParticipant;
+    mapping(address => bool) public isActiveBeneficiary;
+    mapping(address => Beneficiary) public beneficiariesInfo; // Только для активных подопечных
     
     struct Proposal {
         uint256 proposalId;
@@ -44,7 +51,7 @@ contract AlumniCharityFund {
     enum ProposalType { ADD_BENEFICIARY, REMOVE_BENEFICIARY }
     
     // Хранилища
-    mapping(address => Participant) public participants;
+    //mapping(address => Participant) public participants;
     Beneficiary[] public beneficiaries;
     uint256 public totalFunds;
     uint256 public lastPayoutDate;
@@ -53,12 +60,9 @@ contract AlumniCharityFund {
     uint256 public proposalCount;
     mapping(uint256 => Proposal) public proposals;
     
-    // Хранилище для целей депозита (опционально)
-    mapping(address => mapping(string => uint256)) public depositPurposes;
-    
     // События
     event ParticipantJoined(address indexed participant, uint256 amount);
-    event FundsDeposited(address indexed participant, uint256 amount, uint256 newBalance);
+    event FundsDeposited(address indexed participant, uint256 amount, uint256 newTotalBalance);
     event BeneficiaryProposed(
         uint256 indexed proposalId,
         ProposalType proposalType,
@@ -71,8 +75,9 @@ contract AlumniCharityFund {
     event BeneficiaryRemoved(string name, address beneficiaryAddress);
     event PayoutExecuted(uint256 amountPerBeneficiary, uint256 totalDistributed);
     event FundsWithdrawn(address indexed participant, uint256 amount);
-    event ReferralBonus(address indexed referrer, address indexed newParticipant, uint256 bonusAmount);
-    event NonParticipantDepositAttempt(address indexed sender, uint256 amount);
+
+    event ParticipantRemoved(address indexed participant, uint256 refundedAmount);
+    event ParticipantLeft(address indexed participant, uint256 refundedAmount);
     
     // Модификаторы
     modifier onlyAdmin() {
@@ -80,8 +85,21 @@ contract AlumniCharityFund {
         _;
     }
     
-    modifier onlyParticipant() {
-        require(participants[msg.sender].isActive, "Only active participants can call this");
+    // Модификатор для проверки активного участника
+    modifier onlyActiveParticipant() {
+        require(isActiveParticipant[msg.sender], "Only active participants can call this");
+        _;
+    }
+
+    // Модификатор для проверки, что адрес не является участником
+    modifier notAParticipant(address _address) {
+        require(!isActiveParticipant[_address], "Address is already a participant");
+        _;
+    }
+
+    // Модификатор для проверки, что адрес не является подопечным
+    modifier notABeneficiary(address _address) {
+        require(!isActiveBeneficiary[_address], "Address is already a beneficiary");
         _;
     }
     
@@ -90,157 +108,121 @@ contract AlumniCharityFund {
         lastPayoutDate = block.timestamp;
     }
     
-    // Внутренние функции
-    
-    // Обработка депозита
-    function _processDeposit(address participant, uint256 amount) internal {
-        require(amount >= MIN_DEPOSIT, "Deposit too small");
-        require(
-            participants[participant].balance + amount <= MAX_INDIVIDUAL_BALANCE,
-            "Exceeds maximum individual balance"
-        );
+    // Участие в фонде (вступление)
+    function joinFund() external payable notAParticipant(msg.sender) {
+        require(msg.value > 0, "Must contribute funds to join");
+        require(activeParticipants.length < MAX_PARTICIPANTS, "Max participants reached");
         
-        uint256 oldBalance = participants[participant].balance;
-        participants[participant].balance += amount;
-        totalFunds += amount;
+        // Добавляем в массив активных участников
+        activeParticipants.push(msg.sender);
+        isActiveParticipant[msg.sender] = true;
         
-        // Проверка на переполнение
-        assert(participants[participant].balance >= oldBalance);
+        participants[msg.sender] = Participant({
+            balance: msg.value,
+            joinedTimestamp: block.timestamp
+        });
+        
+        totalFunds += msg.value;
+        emit ParticipantJoined(msg.sender, msg.value);
     }
-    
-    // Автоматическая регистрация
+
+    // Внутренняя функция для автоматической регистрации
     function _autoJoinFund(address newParticipant, uint256 amount) internal {
-        require(amount >= MIN_DEPOSIT, "Must contribute minimum amount to join");
-        require(!participants[newParticipant].isActive, "Already a participant");
+        require(amount > 0, "Must contribute funds to join");
+        require(!isActiveParticipant[newParticipant], "Address is already a participant");
         require(getActiveParticipantsCount() < MAX_PARTICIPANTS, "Max participants reached");
-        require(amount <= MAX_INDIVIDUAL_BALANCE, "Initial deposit exceeds maximum limit");
         
         participants[newParticipant] = Participant({
             balance: amount,
-            isActive: true,
+        //    isActive: true,
             joinedTimestamp: block.timestamp
         });
         
         totalFunds += amount;
         emit ParticipantJoined(newParticipant, amount);
     }
-    
-    // Проверка и исполнение предложения
-    function _checkAndExecuteProposal(uint256 proposalId) internal {
-        Proposal storage proposal = proposals[proposalId];
+
+    /*
+    //Функция удаления участника
+    function removeParticipant(address participant) external onlyAdmin {
+        require(isActiveParticipant[participant], "Not an active participant");
         
-        if (proposal.executed || block.timestamp <= proposal.creationTime + VOTING_DURATION) {
-            return;
-        }
-        
-        uint256 totalVotes = proposal.votesFor + proposal.votesAgainst;
-        if (totalVotes == 0) {
-            return;
-        }
-        
-        uint256 approvalPercent = (proposal.votesFor * 100) / totalVotes;
-        
-        if (approvalPercent >= VOTING_THRESHOLD_PERCENT) {
-            _executeProposal(proposalId);
-        }
-    }
-    
-    // Исполнение предложения
-    function _executeProposal(uint256 proposalId) internal {
-        Proposal storage proposal = proposals[proposalId];
-        
-        require(!proposal.executed, "Already executed");
-        require(block.timestamp > proposal.creationTime + VOTING_DURATION, "Voting still active");
-        
-        uint256 totalVotes = proposal.votesFor + proposal.votesAgainst;
-        require(totalVotes > 0, "No votes cast");
-        
-        uint256 approvalPercent = (proposal.votesFor * 100) / totalVotes;
-        require(approvalPercent >= VOTING_THRESHOLD_PERCENT, "Not enough support");
-        
-        proposal.executed = true;
-        
-        if (proposal.proposalType == ProposalType.ADD_BENEFICIARY) {
-            require(beneficiaries.length < MAX_BENEFICIARIES, "Max beneficiaries reached");
-            require(!_isActiveBeneficiary(proposal.beneficiaryAddress), "Beneficiary already exists");
+        // Возвращаем остаток средств
+        uint256 balance = participants[participant].balance;
+        if (balance > 0) {
+            participants[participant].balance = 0;
+            totalFunds -= balance;
             
-            beneficiaries.push(Beneficiary({
-                name: proposal.beneficiaryName,
-                wallet: proposal.beneficiaryAddress,
-                isActive: true,
-                addedTimestamp: block.timestamp
-            }));
-            emit BeneficiaryAdded(proposal.beneficiaryName, proposal.beneficiaryAddress);
-        } else {
-            for (uint256 i = 0; i < beneficiaries.length; i++) {
-                if (beneficiaries[i].wallet == proposal.beneficiaryAddress && beneficiaries[i].isActive) {
-                    beneficiaries[i].isActive = false;
-                    emit BeneficiaryRemoved(proposal.beneficiaryName, proposal.beneficiaryAddress);
-                    break;
-                }
+            (bool success, ) = participant.call{value: balance}("");
+            require(success, "Transfer failed");
+        }
+        
+        // Удаляем из массива активных участников
+        for (uint256 i = 0; i < activeParticipants.length; i++) {
+            if (activeParticipants[i] == participant) {
+                // Меняем с последним элементом и удаляем
+                activeParticipants[i] = activeParticipants[activeParticipants.length - 1];
+                activeParticipants.pop();
+                break;
             }
         }
+        
+        // Очищаем маппинги
+        delete isActiveParticipant[participant];
+        delete participants[participant];
+        
+        emit ParticipantRemoved(participant, balance);
     }
-    
-    // Проверка активного подопечного
-    function _isActiveBeneficiary(address beneficiaryAddress) internal view returns (bool) {
-        for (uint256 i = 0; i < beneficiaries.length; i++) {
-            if (beneficiaries[i].wallet == beneficiaryAddress && beneficiaries[i].isActive) {
-                return true;
+
+    // Или участник может выйти самостоятельно
+    function leaveFund() external onlyActiveParticipant {
+        // Возвращаем средства
+        uint256 balance = participants[msg.sender].balance;
+        participants[msg.sender].balance = 0;
+        totalFunds -= balance;
+        
+        // Удаляем из массива
+        for (uint256 i = 0; i < activeParticipants.length; i++) {
+            if (activeParticipants[i] == msg.sender) {
+                activeParticipants[i] = activeParticipants[activeParticipants.length - 1];
+                activeParticipants.pop();
+                break;
             }
         }
-        return false;
+        
+        // Очищаем маппинги
+        delete isActiveParticipant[msg.sender];
+        delete participants[msg.sender];
+        
+        // Отправляем средства
+        if (balance > 0) {
+            (bool success, ) = msg.sender.call{value: balance}("");
+            require(success, "Transfer failed");
+        }
+        
+        emit ParticipantLeft(msg.sender, balance);
     }
-    
-    // Публичные функции
-    
-    // Участие в фонде (вступление)
-    function joinFund() external payable {
-        require(!participants[msg.sender].isActive, "Already a participant");
-        _autoJoinFund(msg.sender, msg.value);
+    */
+
+    // Внутренняя функция для обработки депозита
+    function _processDeposit(address participant, uint256 amount) internal {
+        require(amount > 0, "Must deposit positive amount");
+        
+        participants[participant].balance += amount;
+        totalFunds += amount;
+        
+        emit FundsDeposited(participant, amount, participants[participant].balance);
     }
     
     // Пополнение счета
-    function deposit() external payable onlyParticipant {
-        require(msg.value > 0, "Must deposit positive amount");
+    function deposit() external payable onlyActiveParticipant {
         _processDeposit(msg.sender, msg.value);
-        emit FundsDeposited(msg.sender, msg.value, participants[msg.sender].balance);
-    }
-    
-    // Пополнение счета с рефералом
-    function depositWithReferral(address referrer) external payable onlyParticipant {
-        require(msg.value >= MIN_DEPOSIT, "Deposit too small");
-        require(referrer != msg.sender, "Cannot refer yourself");
-        
-        // Основной депозит
-        _processDeposit(msg.sender, msg.value);
-        
-        // Реферальный бонус (1%)
-        if (referrer != address(0) && participants[referrer].isActive) {
-            uint256 referralBonus = msg.value / 100;
-            
-            // Начисление бонуса рефереру
-            participants[referrer].balance += referralBonus;
-            totalFunds += referralBonus;
-            
-            emit ReferralBonus(referrer, msg.sender, referralBonus);
-        }
-        
-        emit FundsDeposited(msg.sender, msg.value, participants[msg.sender].balance);
     }
     
     // Вывод средств участником
-    function withdraw(uint256 amount) external onlyParticipant {
+    function withdraw(uint256 amount) external onlyActiveParticipant {
         require(amount > 0, "Amount must be positive");
         require(participants[msg.sender].balance >= amount, "Insufficient balance");
-        
-        // Проверка, что после вывода остается достаточно для минимального баланса (опционально)
-        uint256 minBalance = 0.001 ether;
-        require(
-            participants[msg.sender].balance - amount >= minBalance || 
-            participants[msg.sender].balance - amount == 0,
-            "Balance too low after withdrawal"
-        );
         
         participants[msg.sender].balance -= amount;
         totalFunds -= amount;
@@ -252,9 +234,10 @@ contract AlumniCharityFund {
     }
     
     // Предложение добавить подопечного
-    function proposeAddBeneficiary(string memory name, address beneficiaryAddress) external onlyParticipant {
+    function proposeAddBeneficiary(string memory name, address beneficiaryAddress) external onlyActiveParticipant {
+        require(beneficiaries.length < MAX_BENEFICIARIES, "Max beneficiaries reached");
         require(beneficiaryAddress != address(0), "Invalid address");
-        require(!_isActiveBeneficiary(beneficiaryAddress), "Beneficiary already exists");
+        require(!isActiveBeneficiary[beneficiaryAddress], "Beneficiary already exists");
         
         proposalCount++;
         Proposal storage newProposal = proposals[proposalCount];
@@ -276,9 +259,9 @@ contract AlumniCharityFund {
     }
     
     // Предложение удалить подопечного
-    function proposeRemoveBeneficiary(uint256 beneficiaryIndex) external onlyParticipant {
+    function proposeRemoveBeneficiary(uint256 beneficiaryIndex) external onlyActiveParticipant {
         require(beneficiaryIndex < beneficiaries.length, "Invalid beneficiary index");
-        require(beneficiaries[beneficiaryIndex].isActive, "Beneficiary already inactive");
+     //   require(beneficiaries[beneficiaryIndex].isActive, "Beneficiary already inactive");
         
         proposalCount++;
         Proposal storage newProposal = proposals[proposalCount];
@@ -300,7 +283,7 @@ contract AlumniCharityFund {
     }
     
     // Голосование за предложение
-    function vote(uint256 proposalId, bool support) external onlyParticipant {
+    function vote(uint256 proposalId, bool support) external onlyActiveParticipant {
         Proposal storage proposal = proposals[proposalId];
         
         require(proposal.proposalId != 0, "Proposal does not exist");
@@ -319,55 +302,113 @@ contract AlumniCharityFund {
         
         emit Voted(proposalId, msg.sender, support);
         
-        // Автоматическая проверка исполнения (не блокирующая)
-        if (block.timestamp > proposal.creationTime + VOTING_DURATION) {
-            _checkAndExecuteProposal(proposalId);
+        // Автоматическое исполнение при достижении кворума
+        checkAndExecuteProposal(proposalId);
+    }
+    
+    // Проверка и исполнение предложения
+    function checkAndExecuteProposal(uint256 proposalId) internal {
+        Proposal storage proposal = proposals[proposalId];
+        
+        if (proposal.executed || block.timestamp <= proposal.creationTime + VOTING_DURATION) {
+            return;
+        }
+        
+        uint256 totalVotes = proposal.votesFor + proposal.votesAgainst;
+        if (totalVotes == 0) {
+            return;
+        }
+        
+        uint256 approvalPercent = (proposal.votesFor * 100) / totalVotes;
+        
+        if (approvalPercent >= VOTING_THRESHOLD_PERCENT) {
+            executeProposal(proposalId);
         }
     }
     
-    // Ручное исполнение предложения
-    function executeProposal(uint256 proposalId) external {
+    // Исполнение предложения
+    function executeProposal(uint256 proposalId) public {
         Proposal storage proposal = proposals[proposalId];
         
         require(!proposal.executed, "Already executed");
         require(block.timestamp > proposal.creationTime + VOTING_DURATION, "Voting still active");
         
-        _checkAndExecuteProposal(proposalId);
+        uint256 totalVotes = proposal.votesFor + proposal.votesAgainst;
+        require(totalVotes > 0, "No votes cast");
+        
+        uint256 approvalPercent = (proposal.votesFor * 100) / totalVotes;
+        require(approvalPercent >= VOTING_THRESHOLD_PERCENT, "Not enough support");
+        
+        proposal.executed = true;
+        
+        if (proposal.proposalType == ProposalType.ADD_BENEFICIARY) {
+            _addBeneficiary(proposal.beneficiaryName, proposal.beneficiaryAddress);
+        } else {
+            _removeBeneficiary(proposal.beneficiaryAddress);
+        }
     }
-    
-    // Выплата подопечным
-    function executePayout() external {
-        uint256 activeBeneficiaries = getActiveBeneficiariesCount();
-        require(activeBeneficiaries > 0, "No active beneficiaries");
+
+    // Функция добавления подопечного после голосования
+    function _addBeneficiary(string memory name, address beneficiaryAddress) internal {
+        require(activeBeneficiaries.length < MAX_BENEFICIARIES, "Max beneficiaries reached");
+        require(!isActiveBeneficiary[beneficiaryAddress], "Already a beneficiary");
         
-        uint256 totalPayout = FIXED_PAYMENT * activeBeneficiaries;
-        require(totalFunds >= totalPayout, "Insufficient total funds");
+        activeBeneficiaries.push(beneficiaryAddress);
+        isActiveBeneficiary[beneficiaryAddress] = true;
         
-        // Проверка, что прошел хотя бы 1 месяц с последней выплаты
-        require(block.timestamp >= lastPayoutDate + 30 days, "Payout can be made once per month");
+        beneficiariesInfo[beneficiaryAddress] = Beneficiary({
+            name: name,
+            wallet: beneficiaryAddress,
+            addedTimestamp: block.timestamp
+        });
         
-        // Рассчет коэффициента списания
-        uint256 reductionRatio = (totalPayout * 1e18) / totalFunds;
+        emit BeneficiaryAdded(name, beneficiaryAddress);
+    }
+
+    // Функция удаления подопечного
+    function _removeBeneficiary(address beneficiaryAddress) internal {
+        require(isActiveBeneficiary[beneficiaryAddress], "Not an active beneficiary");
         
-        // Выплата каждому активному подопечному
-        for (uint256 i = 0; i < beneficiaries.length; i++) {
-            if (beneficiaries[i].isActive) {
-                (bool success, ) = beneficiaries[i].wallet.call{value: FIXED_PAYMENT}("");
-                require(success, "Transfer to beneficiary failed");
+        // Удаляем из массива
+        for (uint256 i = 0; i < activeBeneficiaries.length; i++) {
+            if (activeBeneficiaries[i] == beneficiaryAddress) {
+                activeBeneficiaries[i] = activeBeneficiaries[activeBeneficiaries.length - 1];
+                activeBeneficiaries.pop();
+                break;
             }
         }
         
-        // Уменьшение балансов всех участников пропорционально
-        // Внимание: в production нужен более эффективный подход для итерации
-        // Для демонстрации используем массив известных адресов
-        address[] memory participantList = getParticipantAddresses();
+        // Сохраняем информацию перед удалением для события
+        string memory name = beneficiariesInfo[beneficiaryAddress].name;
         
-        for (uint256 i = 0; i < participantList.length; i++) {
-            address participantAddr = participantList[i];
-            if (participants[participantAddr].isActive && participants[participantAddr].balance > 0) {
-                uint256 reduction = (participants[participantAddr].balance * reductionRatio) / 1e18;
-                participants[participantAddr].balance -= reduction;
-            }
+        // Очищаем маппинги
+        delete isActiveBeneficiary[beneficiaryAddress];
+        delete beneficiariesInfo[beneficiaryAddress];
+        
+        emit BeneficiaryRemoved(name, beneficiaryAddress);
+    }
+    
+    // Выплата подопечным (может быть вызвана любым участником)
+    function executePayout() external {
+        require(activeBeneficiaries.length > 0, "No active beneficiaries");
+        require(totalFunds >= FIXED_PAYMENT * activeBeneficiaries.length, "Insufficient total funds");
+        require(block.timestamp >= lastPayoutDate + 30 days, "Payout can be made once per month");
+        
+        uint256 totalPayout = FIXED_PAYMENT * activeBeneficiaries.length;
+        uint256 reductionRatio = (totalPayout * 1e18) / totalFunds;
+        
+        // Выплата каждому активному подопечному
+        for (uint256 i = 0; i < activeBeneficiaries.length; i++) {
+            address beneficiaryAddr = activeBeneficiaries[i];
+            (bool success, ) = beneficiaryAddr.call{value: FIXED_PAYMENT}("");
+            require(success, "Transfer to beneficiary failed");
+        }
+        
+        // Уменьшение балансов всех участников пропорционально
+        for (uint256 i = 0; i < activeParticipants.length; i++) {
+            address participantAddr = activeParticipants[i];
+            uint256 reduction = (participants[participantAddr].balance * reductionRatio) / 1e18;
+            participants[participantAddr].balance -= reduction;
         }
         
         totalFunds -= totalPayout;
@@ -377,120 +418,110 @@ contract AlumniCharityFund {
     }
     
     // Вспомогательные функции
-    
-    // Получение количества активных подопечных
-    function getActiveBeneficiariesCount() public view returns (uint256) {
-        uint256 count = 0;
-        for (uint256 i = 0; i < beneficiaries.length; i++) {
-            if (beneficiaries[i].isActive) {
-                count++;
-            }
-        }
-        return count;
-    }
-    
     // Получение количества активных участников
     function getActiveParticipantsCount() public view returns (uint256) {
-        uint256 count = 0;
-        // Внимание: это демонстрационная функция
-        // В реальном контракте нужно хранить отдельный массив адресов
-        return count;
+        return activeParticipants.length;
+    }
+
+    // Получение количества активных подопечных
+    function getActiveBeneficiariesCount() public view returns (uint256) {
+        return activeBeneficiaries.length;
     }
     
-    // Получение списка адресов участников (упрощенная версия)
-    function getParticipantAddresses() public view returns (address[] memory) {
-        // Внимание: эта функция не будет работать корректно в production
-        // В реальном контракте нужно хранить отдельный массив адресов участников
-        address[] memory emptyArray = new address[](0);
-        return emptyArray;
+    // Получение списка активных участников
+    function getActiveParticipants(uint256 page, uint256 pageSize) external view returns (address[] memory) {
+        require(page > 0, "Page must be positive");
+        uint256 start = (page - 1) * pageSize;
+        require(start < activeParticipants.length, "Page out of range");
+        
+        uint256 end = start + pageSize;
+        if (end > activeParticipants.length) {
+            end = activeParticipants.length;
+        }
+        
+        address[] memory result = new address[](end - start);
+        for (uint256 i = start; i < end; i++) {
+            result[i - start] = activeParticipants[i];
+        }
+        
+        return result;
+    }
+
+    // Получение списка активных подопечных
+    function getActiveBeneficiaries() external view returns (Beneficiary[] memory) {
+        Beneficiary[] memory result = new Beneficiary[](activeBeneficiaries.length);
+        
+        for (uint256 i = 0; i < activeBeneficiaries.length; i++) {
+            address beneficiaryAddr = activeBeneficiaries[i];
+            result[i] = beneficiariesInfo[beneficiaryAddr];
+        }
+        
+        return result;
     }
     
-    // Получение всех подопечных
+    /*
+    function isActiveBeneficiary(address beneficiaryAddress) internal view returns (bool) {
+        for (uint256 i = 0; i < beneficiaries.length; i++) {
+            if (beneficiaries[i].wallet == beneficiaryAddress && beneficiaries[i].isActive) {
+                return true;
+            }
+        }
+        return false;
+    }
+    */
+    
+    /*
     function getBeneficiaries() external view returns (Beneficiary[] memory) {
         return beneficiaries;
     }
+    */
     
-    // Получение информации о голосовании
     function getProposalVotes(uint256 proposalId) external view returns (
         uint256 votesFor,
         uint256 votesAgainst,
         uint256 totalVoters,
-        bool executed,
-        uint256 endTime
+        bool executed
     ) {
         Proposal storage proposal = proposals[proposalId];
-        require(proposal.proposalId != 0, "Proposal does not exist");
-        
         return (
             proposal.votesFor,
             proposal.votesAgainst,
             proposal.totalVoters,
-            proposal.executed,
-            proposal.creationTime + VOTING_DURATION
+            proposal.executed
         );
     }
     
-    // Принудительное исполнение просроченных предложений
+    // Функция для принудительного исполнения просроченных предложений
     function executeExpiredProposals(uint256[] calldata proposalIds) external {
         for (uint256 i = 0; i < proposalIds.length; i++) {
-            _checkAndExecuteProposal(proposalIds[i]);
+            checkAndExecuteProposal(proposalIds[i]);
         }
     }
     
-    // Получение информации о фонде
+    // Получение информации о контракте
     function getFundInfo() external view returns (
+        uint256 totalParticipants,
         uint256 totalActiveBeneficiaries,
         uint256 nextPayoutDate,
-        uint256 requiredForNextPayout,
-        uint256 contractBalance
+        uint256 requiredForNextPayout
     ) {
         return (
+            getActiveParticipantsCount(),
             getActiveBeneficiariesCount(),
             lastPayoutDate + 30 days,
-            FIXED_PAYMENT * getActiveBeneficiariesCount(),
-            address(this).balance
+            FIXED_PAYMENT * getActiveBeneficiariesCount()
         );
     }
     
-    // Получение баланса участника
-    function getParticipantBalance(address participant) external view returns (uint256) {
-        return participants[participant].balance;
-    }
-    
-    // Fallback функция для приема ether
     receive() external payable {
-        // Если отправитель уже участник - пополняем счет
-        if (participants[msg.sender].isActive) {
-            require(msg.value >= MIN_DEPOSIT, "Deposit too small");
-            _processDeposit(msg.sender, msg.value);
-            emit FundsDeposited(msg.sender, msg.value, participants[msg.sender].balance);
-        } else {
-            // Автоматическая регистрация при первом депозите
+        // Если отправитель еще не участник - сначала регистрируем
+        if (!isActiveParticipant[msg.sender]) {
+            // Автоматически регистрируем как участника
             _autoJoinFund(msg.sender, msg.value);
+        } else {
+            // Если уже участник - пополняем счет
+            _processDeposit(msg.sender, msg.value);
         }
     }
-    
-    // Функция для администратора (опционально)
-    
-    // Изменение админа (только текущий админ)
-    function transferAdmin(address newAdmin) external onlyAdmin {
-        require(newAdmin != address(0), "Invalid address");
-        admin = newAdmin;
-    }
-    
-    // Экстренная остановка выплат (только админ)
-    function emergencyPause() external onlyAdmin {
-        // Здесь можно добавить логику паузы
-        // Например, установить флаг paused = true
-    }
-    
-    // Возврат средств в экстренной ситуации (только админ)
-    function emergencyWithdraw() external onlyAdmin {
-        // Только если нет активных подопечных
-        require(getActiveBeneficiariesCount() == 0, "Active beneficiaries exist");
-        
-        uint256 contractBalance = address(this).balance;
-        (bool success, ) = admin.call{value: contractBalance}("");
-        require(success, "Emergency withdrawal failed");
-    }
+
 }
